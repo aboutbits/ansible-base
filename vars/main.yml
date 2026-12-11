@@ -1,0 +1,8 @@
+---
+# k3s-uncordon.service runs only while this file exists: k3s-reboot.sh leaves it after a drain.
+base_k3s_reboot_marker: /var/lib/k3s-reboot/drained
+# unattended-upgrades reboots only when it runs, so k3s-reboot.timer runs only with unattended updates too.
+base_k3s_reboot_enabled: >-
+  {{ (base_unattended_reboot_enabled | bool)
+  and (base_unattended_update_enabled | bool)
+  and (base_unattended_reboot_k3s_drain_hook | bool) }}

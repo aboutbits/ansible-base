@@ -7,10 +7,29 @@ Base setup of a server.
 
 - `base_timezone`: Timezone to configure on the host
 - `base_unattended_update_enabled`: Whether unattended updates should be enabled (default: `true`)
-- `base_unattended_reboot_enabled`: Whether unattended upgrades may reboot automatically if needed (default: `true`)
-- `base_unattended_reboot_time`: Time when unattended-upgrades should reboot if needed (default: `"05:00"`)
-- `base_unattended_reboot_k3s_drain_hook`: Whether to install a k3s drain pre-reboot hook (default: `false`)
-- `base_unattended_reboot_k3s_drain_timeout`: Timeout for `k3s kubectl drain` in the optional k3s hook (default: `"120s"`)
+- `base_unattended_reboot_enabled`: Whether the server may reboot automatically if an update needs it (default: `true`)
+- `base_unattended_reboot_time`: Daily time of the automatic reboot (default: `"05:00"`)
+- `base_unattended_reboot_k3s_drain_hook`: Whether the server is a k3s server node (`k3s.service`) that is drained before the automatic reboot and uncordoned after it (default: `false`)
+- `base_unattended_reboot_k3s_drain_timeout`: Timeout of `k3s kubectl drain` before the automatic reboot (default: `"120s"`)
+
+## Automatic Reboot
+
+unattended-upgrades installs the updates. If an update needs a reboot (`/var/run/reboot-required`), the server reboots at `base_unattended_reboot_time`. How it reboots, and when it checks for logged-in users, depends on `base_unattended_reboot_k3s_drain_hook`.
+
+**Without k3s** (`false`): unattended-upgrades reboots by itself (`Unattended-Upgrade::Automatic-Reboot`). It checks for logged-in users when it finishes installing the updates, not at the reboot time: if nobody is logged in then, the server reboots at the next `base_unattended_reboot_time`, even if a user has logged in since.
+
+**k3s node** (`true`): unattended-upgrades has no hook that runs before its reboot, so it does not reboot. The timer `k3s-reboot.timer` runs `/usr/local/bin/k3s-reboot.sh` instead. If a user is logged in at that time, it does not reboot. Otherwise:
+
+1. If k3s is not installed yet, it reboots without a drain.
+2. It drains the node with `--dry-run=server` first. If a PodDisruptionBudget would block the drain, it does not reboot, and it evicts and cordons nothing.
+3. It drains the node and reboots. If the drain fails, it does not reboot, and `k3s-uncordon.service` uncordons the node at once.
+4. After the boot, `k3s-uncordon.service` uncordons the node. It retries every 15 seconds until k3s answers.
+
+A node that was already cordoned before the drain stays cordoned. A failed run shows as a failed `k3s-reboot.service`, and it is tried again the next day.
+
+On a single-node cluster, every PodDisruptionBudget must allow one disruption (`kubectl get pdb -A`, column `ALLOWED DISRUPTIONS`), or the node never reboots.
+
+Use it only on k3s server nodes. An agent node (`k3s-agent.service`) has no kubeconfig for `k3s kubectl`, so `k3s-reboot.sh` fails there every day and the node never reboots.
 
 ## Example Playbook
 
