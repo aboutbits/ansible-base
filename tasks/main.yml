@@ -137,7 +137,8 @@
       [Service]
       Type=oneshot
       ExecStart=/usr/local/bin/k3s-reboot.sh
-      TimeoutStartSec=30min
+      # Every kubectl call in the script has its own timeout, so a fixed limit here would only cap base_unattended_reboot_k3s_drain_timeout.
+      TimeoutStartSec=infinity
       # A script killed or timed out after the drain would leave the node cordoned.
       ExecStopPost=/bin/sh -c '[ "$SERVICE_RESULT" = "success" ] || [ ! -f {{ base_k3s_reboot_marker }} ] || \
         systemctl start --no-block k3s-uncordon.service'
@@ -218,6 +219,18 @@
     path: /etc/systemd/system/k3s-reboot.timer
   register: base_k3s_reboot_timer
   when: not (base_k3s_reboot_enabled | bool)
+
+# A run that has not written the marker yet would still drain and reboot after k3s-uncordon.service is gone.
+- name: Stop a running k3s reboot before the drain is disabled
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: stopped
+  loop:
+    - k3s-reboot.timer
+    - k3s-reboot.service
+  when:
+    - not (base_k3s_reboot_enabled | bool)
+    - base_k3s_reboot_timer.stat.exists
 
 # Removing k3s-uncordon.service and the marker would leave a drained node cordoned.
 - name: Uncordon the k3s node that a drain left cordoned before the drain is disabled
