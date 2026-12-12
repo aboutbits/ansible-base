@@ -93,12 +93,13 @@
         systemctl reboot
         exit 0
       fi
-      if ! unschedulable="$(k3s kubectl get node "${node_name}" -o jsonpath='{.spec.unschedulable}')"; then
+      if ! unschedulable="$(k3s kubectl get node "${node_name}" --request-timeout=30s -o jsonpath='{.spec.unschedulable}')"; then
         echo "Reboot required, but not rebooting because the k3s node cannot be read: ${node_name}" >&2
         exit 1
       fi
       # Finds a blocking PodDisruptionBudget before anything is evicted. Without --timeout, kubectl retries a blocked eviction forever.
-      if ! k3s kubectl drain "${node_name}" --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=60s >/dev/null; then
+      # Without --request-timeout, kubectl waits forever for an API server that does not answer.
+      if ! k3s kubectl drain "${node_name}" --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=60s --request-timeout=30s >/dev/null; then
         echo "Reboot required, but not rebooting because the drain would fail: ${node_name}" >&2
         exit 1
       fi
@@ -110,6 +111,7 @@
       if ! k3s kubectl drain "${node_name}" \
         --ignore-daemonsets \
         --delete-emptydir-data \
+        --request-timeout=30s \
         --timeout={{ base_unattended_reboot_k3s_drain_timeout }}; then
         echo "Reboot required, but not rebooting because the drain failed: ${node_name}" >&2
         # Not a direct uncordon: the API may not answer now, and the service retries until it does.
@@ -169,7 +171,7 @@
       set -uo pipefail
       marker="{{ base_k3s_reboot_marker }}"
       node_name="$(hostname)"
-      if ! k3s kubectl uncordon "${node_name}"; then
+      if ! k3s kubectl uncordon "${node_name}" --request-timeout=30s; then
         echo "Could not uncordon the k3s node yet: ${node_name}" >&2
         exit 1
       fi
