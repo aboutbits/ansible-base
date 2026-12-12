@@ -11,6 +11,7 @@ Base setup of a server.
 - `base_unattended_reboot_time`: Daily time of the automatic reboot (default: `"05:00"`)
 - `base_unattended_reboot_k3s_drain_hook`: Whether the server is a k3s server node (`k3s.service`) that is drained before the automatic reboot and uncordoned after it (default: `false`)
 - `base_unattended_reboot_k3s_drain_timeout`: Timeout of `k3s kubectl drain` before the automatic reboot (default: `"300s"`)
+- `base_unattended_reboot_k3s_node_name`: Name of the k3s node, only needed when k3s runs with its own `node-name` (default: `""`, the lowercased hostname, as k3s names the node)
 
 ## Automatic Reboot
 

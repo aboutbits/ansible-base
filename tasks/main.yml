@@ -79,7 +79,11 @@
       #!/bin/bash
       set -uo pipefail
       marker="{{ base_k3s_reboot_marker }}"
-      node_name="$(hostname)"
+      # k3s names the node after the lowercased hostname, unless --node-name sets another name.
+      node_name="{{ base_unattended_reboot_k3s_node_name }}"
+      if [ -z "${node_name}" ]; then
+        node_name="$(hostname | tr '[:upper:]' '[:lower:]')"
+      fi
       if [ ! -f /var/run/reboot-required ]; then
         exit 0
       fi
@@ -171,7 +175,11 @@
       #!/bin/bash
       set -uo pipefail
       marker="{{ base_k3s_reboot_marker }}"
-      node_name="$(hostname)"
+      # k3s names the node after the lowercased hostname, unless --node-name sets another name.
+      node_name="{{ base_unattended_reboot_k3s_node_name }}"
+      if [ -z "${node_name}" ]; then
+        node_name="$(hostname | tr '[:upper:]' '[:lower:]')"
+      fi
       if ! k3s kubectl uncordon "${node_name}" --request-timeout=30s; then
         echo "Could not uncordon the k3s node yet: ${node_name}" >&2
         exit 1
