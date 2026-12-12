@@ -24,77 +24,51 @@
     group: root
     mode: '0644'
 
-- name: Create unattended-upgrades pre-reboot hooks directory
-  ansible.builtin.file:
-    path: /etc/unattended-upgrades/pre-reboot-hooks.d
-    state: directory
-    owner: root
-    group: root
-    mode: '0755'
-  when: base_unattended_reboot_enabled
+# unattended-upgrades also takes "now" or "+30", which OnCalendar does not. Checked before the switch below, so a wrong value leaves the host as it was.
+- name: Check that the k3s reboot time is a time of day
+  ansible.builtin.assert:
+    that: base_unattended_reboot_time is match('^[0-2]?[0-9]:[0-5][0-9]$')
+    fail_msg: "base_unattended_reboot_time must be HH:MM with the k3s drain, not {{ base_unattended_reboot_time }}"
+    quiet: true
+  when: base_k3s_reboot_enabled | bool
 
-- name: Deploy unattended-upgrades pre-reboot hooks runner
-  ansible.builtin.copy:
-    dest: /usr/local/bin/unattended-pre-reboot-hooks.sh
-    owner: root
-    group: root
-    mode: '0755'
-    content: |
-      #!/bin/bash
-      set -uo pipefail
-      shopt -s nullglob
-      hook_dir="/etc/unattended-upgrades/pre-reboot-hooks.d"
-      hook_failed=0
-      for hook in "${hook_dir}"/*; do
-        [ -f "$hook" ] || continue
-        [ -x "$hook" ] || continue
-        if ! "$hook"; then
-          echo "Pre-reboot hook failed: ${hook}" >&2
-          hook_failed=1
-        fi
-      done
-      if [ "${hook_failed}" -ne 0 ]; then
-        exit 1
-      fi
-  when: base_unattended_reboot_enabled
-
-- name: Deploy k3s pre-reboot drain hook
-  ansible.builtin.copy:
-    dest: /etc/unattended-upgrades/pre-reboot-hooks.d/10-k3s-drain
-    owner: root
-    group: root
-    mode: '0755'
-    content: |
-      #!/bin/bash
-      set -euo pipefail
-      shopt -s nullglob
-      node_name="$(hostname)"
-      if ! k3s kubectl get node "${node_name}" >/dev/null 2>&1; then
-        echo "k3s node not found: ${node_name}" >&2
-        exit 0
-      fi
-      k3s kubectl drain "${node_name}" \
-        --ignore-daemonsets \
-        --delete-emptydir-data \
-        --timeout={{ base_unattended_reboot_k3s_drain_timeout }} || {
-          echo "k3s drain failed for node: ${node_name}" >&2
-          exit 1
-        }
-  when:
-    - base_unattended_reboot_enabled
-    - base_unattended_reboot_k3s_drain_hook
-
+# unattended-upgrades has no pre-reboot hook, so a k3s node reboots through k3s-reboot.timer, which drains it first.
 - name: Configure unattended-upgrades reboot behavior
   ansible.builtin.blockinfile:
     path: /etc/apt/apt.conf.d/50unattended-upgrades
     create: true
+    mode: '0644'
     marker: "// {mark} ANSIBLE MANAGED"
     block: |
       Unattended-Upgrade::Automatic-Reboot "true";
       Unattended-Upgrade::Automatic-Reboot-WithUsers "false";
       Unattended-Upgrade::Automatic-Reboot-Time "{{ base_unattended_reboot_time }}";
-      Unattended-Upgrade::Pre-Reboot-Hook "/usr/local/bin/unattended-pre-reboot-hooks.sh";
-  when: base_unattended_reboot_enabled
+  when:
+    - base_unattended_reboot_enabled
+    - not (base_unattended_reboot_k3s_drain_hook | bool)
+
+- name: Leave the reboot of a k3s node to k3s-reboot.timer
+  ansible.builtin.blockinfile:
+    path: /etc/apt/apt.conf.d/50unattended-upgrades
+    create: true
+    mode: '0644'
+    marker: "// {mark} ANSIBLE MANAGED"
+    block: |
+      Unattended-Upgrade::Automatic-Reboot "false";
+  register: base_k3s_reboot_switch
+  when:
+    - base_unattended_reboot_enabled
+    - base_unattended_reboot_k3s_drain_hook | bool
+
+# A reboot that unattended-upgrades scheduled with "shutdown -r <time>" would skip the drain.
+- name: Cancel a reboot that unattended-upgrades scheduled before the switch to k3s-reboot.timer
+  ansible.builtin.command:
+    cmd: shutdown -c
+    removes: /run/systemd/shutdown/scheduled
+  when:
+    - base_unattended_reboot_enabled
+    - base_unattended_reboot_k3s_drain_hook | bool
+    - base_k3s_reboot_switch is changed
 
 - name: Remove unattended-upgrades reboot behavior when disabled
   ansible.builtin.blockinfile:
@@ -103,20 +77,229 @@
     state: absent
   when: not base_unattended_reboot_enabled
 
-- name: Remove unattended-upgrades pre-reboot hooks runner when reboot is disabled
-  ansible.builtin.file:
-    path: /usr/local/bin/unattended-pre-reboot-hooks.sh
-    state: absent
-  when: not base_unattended_reboot_enabled
+- name: Deploy k3s reboot script
+  ansible.builtin.copy:
+    dest: /usr/local/bin/k3s-reboot.sh
+    owner: root
+    group: root
+    mode: '0755'
+    content: |
+      #!/bin/bash
+      set -uo pipefail
+      marker="{{ base_k3s_reboot_marker }}"
+      # k3s names the node after the lowercased hostname, unless --node-name sets another name.
+      node_name="{{ base_unattended_reboot_k3s_node_name }}"
+      if [ -z "${node_name}" ]; then
+        node_name="$(hostname | tr '[:upper:]' '[:lower:]')"
+      fi
+      if [ ! -f /var/run/reboot-required ]; then
+        exit 0
+      fi
+      # The same rule as Automatic-Reboot-WithUsers "false" of unattended-upgrades, which also asks "users"
+      if [ -n "$(users)" ]; then
+        echo "Reboot required, but not rebooting because users are logged in"
+        exit 0
+      fi
+      if ! command -v k3s >/dev/null 2>&1; then
+        echo "Reboot required, k3s is not installed, rebooting without a drain"
+        systemctl reboot
+        exit 0
+      fi
+      if ! unschedulable="$(k3s kubectl get node "${node_name}" --request-timeout=30s -o jsonpath='{.spec.unschedulable}')"; then
+        echo "Reboot required, but not rebooting because the k3s node cannot be read: ${node_name}" >&2
+        exit 1
+      fi
+      # Finds a blocking PodDisruptionBudget before anything is evicted. Without --timeout, kubectl retries a blocked eviction forever.
+      # Without --request-timeout, kubectl waits forever for an API server that does not answer.
+      if ! k3s kubectl drain "${node_name}" --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=60s --request-timeout=30s >/dev/null; then
+        echo "Reboot required, but not rebooting because the drain would fail: ${node_name}" >&2
+        exit 1
+      fi
+      # Without the marker, a node that was cordoned by hand stays cordoned after the reboot.
+      if [ "${unschedulable}" != "true" ]; then
+        mkdir -p "$(dirname "${marker}")"
+        touch "${marker}"
+      fi
+      if ! k3s kubectl drain "${node_name}" \
+        --ignore-daemonsets \
+        --delete-emptydir-data \
+        --request-timeout=30s \
+        --timeout={{ base_unattended_reboot_k3s_drain_timeout }}; then
+        echo "Reboot required, but not rebooting because the drain failed: ${node_name}" >&2
+        # Not a direct uncordon: the API may not answer now, and the service retries until it does.
+        if [ -f "${marker}" ]; then
+          systemctl start --no-block k3s-uncordon.service
+        fi
+        exit 1
+      fi
+      echo "Reboot required, k3s node drained, rebooting: ${node_name}"
+      systemctl reboot
+  when: base_k3s_reboot_enabled | bool
 
-- name: Remove k3s pre-reboot drain hook when disabled
-  ansible.builtin.file:
-    path: /etc/unattended-upgrades/pre-reboot-hooks.d/10-k3s-drain
-    state: absent
-  when: not (base_unattended_reboot_enabled and base_unattended_reboot_k3s_drain_hook)
+- name: Deploy k3s reboot service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/k3s-reboot.service
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Drain the k3s node and reboot, if an update needs it
 
-- name: Remove unattended-upgrades pre-reboot hooks directory when reboot is disabled
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/k3s-reboot.sh
+      # Every kubectl call in the script has its own timeout, so a fixed limit here would only cap base_unattended_reboot_k3s_drain_timeout.
+      TimeoutStartSec=infinity
+      # A script killed or timed out after the drain would leave the node cordoned.
+      ExecStopPost=/bin/sh -c '[ "$SERVICE_RESULT" = "success" ] || [ ! -f {{ base_k3s_reboot_marker }} ] || \
+        systemctl start --no-block k3s-uncordon.service'
+  when: base_k3s_reboot_enabled | bool
+
+- name: Deploy k3s reboot timer
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/k3s-reboot.timer
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Drain the k3s node and reboot at {{ base_unattended_reboot_time }}, if an update needs it
+
+      [Timer]
+      OnCalendar=*-*-* {{ base_unattended_reboot_time }}
+
+      [Install]
+      WantedBy=timers.target
+  when: base_k3s_reboot_enabled | bool
+
+- name: Deploy k3s uncordon script
+  ansible.builtin.copy:
+    dest: /usr/local/bin/k3s-uncordon.sh
+    owner: root
+    group: root
+    mode: '0755'
+    content: |
+      #!/bin/bash
+      set -uo pipefail
+      marker="{{ base_k3s_reboot_marker }}"
+      # k3s names the node after the lowercased hostname, unless --node-name sets another name.
+      node_name="{{ base_unattended_reboot_k3s_node_name }}"
+      if [ -z "${node_name}" ]; then
+        node_name="$(hostname | tr '[:upper:]' '[:lower:]')"
+      fi
+      if ! k3s kubectl uncordon "${node_name}" --request-timeout=30s; then
+        echo "Could not uncordon the k3s node yet: ${node_name}" >&2
+        exit 1
+      fi
+      rm -f "${marker}"
+  when: base_k3s_reboot_enabled | bool
+
+- name: Deploy k3s uncordon service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/k3s-uncordon.service
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Uncordon the k3s node after the drain of k3s-reboot.service
+      After=k3s.service
+      ConditionPathExists={{ base_k3s_reboot_marker }}
+      # No start limit: the node must not stay cordoned, however long k3s takes to start.
+      StartLimitIntervalSec=0
+
+      [Service]
+      Type=simple
+      ExecStart=/usr/local/bin/k3s-uncordon.sh
+      Restart=on-failure
+      RestartSec=15
+
+      [Install]
+      WantedBy=multi-user.target
+  when: base_k3s_reboot_enabled | bool
+
+- name: Enable k3s reboot timer and k3s uncordon service
+  ansible.builtin.systemd:
+    name: "{{ item.name }}"
+    enabled: true
+    state: "{{ item.state | default(omit) }}"
+    daemon_reload: true
+  loop:
+    - { name: k3s-reboot.timer, state: started }
+    - { name: k3s-uncordon.service }
+  when: base_k3s_reboot_enabled | bool
+  # In check mode the unit files above are not written, so on a first run systemd cannot find the units.
+  ignore_errors: "{{ ansible_check_mode }}"
+
+- name: Check for the k3s reboot timer
+  ansible.builtin.stat:
+    path: /etc/systemd/system/k3s-reboot.timer
+  register: base_k3s_reboot_timer
+  when: not (base_k3s_reboot_enabled | bool)
+
+# A run that has not written the marker yet would still drain and reboot after k3s-uncordon.service is gone.
+- name: Stop a running k3s reboot before the drain is disabled
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: stopped
+  loop:
+    - k3s-reboot.timer
+    - k3s-reboot.service
+  when:
+    - not (base_k3s_reboot_enabled | bool)
+    - base_k3s_reboot_timer.stat.exists
+
+# Removing k3s-uncordon.service and the marker would leave a drained node cordoned.
+- name: Uncordon the k3s node that a drain left cordoned before the drain is disabled
+  ansible.builtin.command:
+    cmd: /usr/local/bin/k3s-uncordon.sh
+    removes: "{{ base_k3s_reboot_marker }}"
+  when: not (base_k3s_reboot_enabled | bool)
+
+- name: Disable k3s reboot timer and k3s uncordon service when the drain is disabled
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - k3s-reboot.timer
+    - k3s-uncordon.service
+  when:
+    - not (base_k3s_reboot_enabled | bool)
+    - base_k3s_reboot_timer.stat.exists
+
+- name: Remove k3s reboot and uncordon files when the drain is disabled
   ansible.builtin.file:
-    path: /etc/unattended-upgrades/pre-reboot-hooks.d
+    path: "{{ item }}"
     state: absent
-  when: not base_unattended_reboot_enabled
+  loop:
+    - /usr/local/bin/k3s-reboot.sh
+    - /etc/systemd/system/k3s-reboot.service
+    - /etc/systemd/system/k3s-reboot.timer
+    - /usr/local/bin/k3s-uncordon.sh
+    - /etc/systemd/system/k3s-uncordon.service
+    - "{{ base_k3s_reboot_marker | dirname }}"
+  register: base_k3s_reboot_removed
+  when: not (base_k3s_reboot_enabled | bool)
+
+- name: Reload systemd after removing the k3s units
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: base_k3s_reboot_removed is changed
+
+# unattended-upgrades never calls these files: it has no pre-reboot hook.
+- name: Remove the pre-reboot hooks runner and k3s drain hook
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /usr/local/bin/unattended-pre-reboot-hooks.sh
+    - /etc/unattended-upgrades/pre-reboot-hooks.d/10-k3s-drain
+
+- name: Remove the pre-reboot hooks directory if it is empty
+  ansible.builtin.command:
+    cmd: rmdir /etc/unattended-upgrades/pre-reboot-hooks.d
+    removes: /etc/unattended-upgrades/pre-reboot-hooks.d
+  failed_when: false
+  changed_when: false
