@@ -24,6 +24,14 @@
     group: root
     mode: '0644'
 
+# unattended-upgrades also takes "now" or "+30", which OnCalendar does not. Checked before the switch below, so a wrong value leaves the host as it was.
+- name: Check that the k3s reboot time is a time of day
+  ansible.builtin.assert:
+    that: base_unattended_reboot_time is match('^[0-2]?[0-9]:[0-5][0-9]$')
+    fail_msg: "base_unattended_reboot_time must be HH:MM with the k3s drain, not {{ base_unattended_reboot_time }}"
+    quiet: true
+  when: base_k3s_reboot_enabled | bool
+
 # unattended-upgrades has no pre-reboot hook, so a k3s node reboots through k3s-reboot.timer, which drains it first.
 - name: Configure unattended-upgrades reboot behavior
   ansible.builtin.blockinfile:
@@ -221,6 +229,8 @@
     - { name: k3s-reboot.timer, state: started }
     - { name: k3s-uncordon.service }
   when: base_k3s_reboot_enabled | bool
+  # In check mode the unit files above are not written, so on a first run systemd cannot find the units.
+  ignore_errors: "{{ ansible_check_mode }}"
 
 - name: Check for the k3s reboot timer
   ansible.builtin.stat:
