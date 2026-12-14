@@ -117,8 +117,10 @@
       fi
       # Without the marker, a node that was cordoned by hand stays cordoned after the reboot.
       if [ "${unschedulable}" != "true" ]; then
-        mkdir -p "$(dirname "${marker}")"
-        touch "${marker}"
+        if ! mkdir -p "$(dirname "${marker}")" || ! touch "${marker}"; then
+          echo "Reboot required, but not rebooting because the marker cannot be written: ${marker}" >&2
+          exit 1
+        fi
       fi
       if ! k3s kubectl drain "${node_name}" \
         --ignore-daemonsets \
