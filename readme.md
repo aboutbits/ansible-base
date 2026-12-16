@@ -13,6 +13,17 @@ Base setup of a server.
 - `base_unattended_reboot_k3s_drain_timeout`: Timeout of `k3s kubectl drain` before the automatic reboot (default: `"300s"`)
 - `base_unattended_reboot_k3s_node_name`: Name of the k3s node, only needed when k3s runs with its own `node-name` (default: `""`, the lowercased hostname, as k3s names the node)
 
+## Example Playbook
+
+```yaml
+- hosts: all
+  tasks:
+    - ansible.builtin.include_role:
+        name: ansible-base
+      vars:
+        base_timezone: "Europe/Rome"
+```
+
 ## Automatic Reboot
 
 unattended-upgrades installs the updates. If an update needs a reboot (`/var/run/reboot-required`), the server reboots at `base_unattended_reboot_time`. How it reboots, and when it checks for logged-in users, depends on `base_unattended_reboot_k3s_drain_hook`. Ubuntu 26.04 has no utmp, so there neither mode sees logged-in users, and the server reboots even while someone is logged in.
@@ -40,17 +51,6 @@ On a single-node cluster, every PodDisruptionBudget must allow as many disruptio
 Use it only on k3s server nodes. An agent node (`k3s-agent.service`) has no kubeconfig for `k3s kubectl`, so `k3s-reboot.sh` fails there every day and the node never reboots.
 
 On a cluster with several server nodes, give each node its own `base_unattended_reboot_time`, for example in host_vars, further apart than `base_unattended_reboot_k3s_drain_timeout` plus the time a node needs to boot and be uncordoned. With the same time, all nodes drain at once and cordon each other, so the evicted pods have no node to run on, and then all nodes reboot together.
-
-## Example Playbook
-
-```yaml
-- hosts: all
-  tasks:
-    - ansible.builtin.include_role:
-        name: ansible-base
-      vars:
-        base_timezone: "Europe/Rome"
-```
 
 ## Build & Publish
 
