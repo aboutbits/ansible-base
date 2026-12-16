@@ -87,34 +87,41 @@
       #!/bin/bash
       set -uo pipefail
       marker="{{ base_k3s_reboot_marker }}"
+
       # k3s names the node after the lowercased hostname, unless --node-name sets another name.
       node_name="{{ base_unattended_reboot_k3s_node_name }}"
       if [ -z "${node_name}" ]; then
         node_name="$(hostname | tr '[:upper:]' '[:lower:]')"
       fi
+
       if [ ! -f /var/run/reboot-required ]; then
         exit 0
       fi
+
       # The same rule as Automatic-Reboot-WithUsers "false" of unattended-upgrades, which also asks "users"
       if [ -n "$(users)" ]; then
         echo "Reboot required, but not rebooting because users are logged in"
         exit 0
       fi
+
       if ! command -v k3s >/dev/null 2>&1; then
         echo "Reboot required, k3s is not installed, rebooting without a drain"
         systemctl reboot
         exit 0
       fi
+
       if ! unschedulable="$(k3s kubectl get node "${node_name}" --request-timeout=30s -o jsonpath='{.spec.unschedulable}')"; then
         echo "Reboot required, but not rebooting because the k3s node cannot be read: ${node_name}" >&2
         exit 1
       fi
+
       # Finds a blocking PodDisruptionBudget before anything is evicted. Without --timeout, kubectl retries a blocked eviction forever.
       # Without --request-timeout, kubectl waits forever for an API server that does not answer.
       if ! k3s kubectl drain "${node_name}" --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=60s --request-timeout=30s >/dev/null; then
         echo "Reboot required, but not rebooting because the drain would fail: ${node_name}" >&2
         exit 1
       fi
+
       # Without the marker, a node that was cordoned by hand stays cordoned after the reboot.
       if [ "${unschedulable}" != "true" ]; then
         if ! mkdir -p "$(dirname "${marker}")" || ! touch "${marker}"; then
@@ -122,6 +129,7 @@
           exit 1
         fi
       fi
+
       if ! k3s kubectl drain "${node_name}" \
         --ignore-daemonsets \
         --delete-emptydir-data \
@@ -134,6 +142,7 @@
         fi
         exit 1
       fi
+
       echo "Reboot required, k3s node drained, rebooting: ${node_name}"
       systemctl reboot
   when: base_k3s_reboot_enabled | bool
@@ -185,11 +194,13 @@
       #!/bin/bash
       set -uo pipefail
       marker="{{ base_k3s_reboot_marker }}"
+
       # k3s names the node after the lowercased hostname, unless --node-name sets another name.
       node_name="{{ base_unattended_reboot_k3s_node_name }}"
       if [ -z "${node_name}" ]; then
         node_name="$(hostname | tr '[:upper:]' '[:lower:]')"
       fi
+
       if ! k3s kubectl uncordon "${node_name}" --request-timeout=30s; then
         echo "Could not uncordon the k3s node yet: ${node_name}" >&2
         exit 1
